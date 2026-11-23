@@ -58,6 +58,11 @@
   --dio-diff-del-text: #7f1d1d;
   --dio-diff-hunk-bg: #eef3fd;
   --dio-diff-hunk-text: #1e3a8a;
+  /* The characters that actually changed inside a replaced line (§52). A tint
+     of the row's own colour, so a mark reads as "here" and not as a second
+     kind of row. */
+  --dio-diff-mark-add-bg: #b7e4c7;
+  --dio-diff-mark-del-bg: #f7c6c2;
 
   /* Status colours of the changes view. */
   --dio-status-modified: #b07d00;
@@ -128,6 +133,8 @@
   --dio-diff-del-text: #ffc0c0;
   --dio-diff-hunk-bg: #141d33;
   --dio-diff-hunk-text: #a5c3ff;
+  --dio-diff-mark-add-bg: #1f5130;
+  --dio-diff-mark-del-bg: #6b2326;
 
   --dio-status-modified: #e3b341;
   --dio-status-added: #7ee787;
@@ -2135,6 +2142,31 @@ body.diorama-resizing {
 
 .diorama-diff__line--meta {
   color: var(--dio-muted);
+}
+
+/* The characters that changed **inside** a replaced line (contract.md §52).
+   A row's tone says "this line changed"; the mark says where. It is a tint of
+   the row's own colour, so the two read as one thing at two levels of detail,
+   and it sits under the token colour of whatever it covers — the token still
+   owns the glyph colour, the mark only the background. */
+.diorama-diff__mark {
+  border-radius: 2px;
+  color: inherit;
+}
+
+.diorama-diff__mark--add {
+  background: var(--dio-diff-mark-add-bg);
+}
+
+.diorama-diff__mark--del {
+  background: var(--dio-diff-mark-del-bg);
+}
+
+/* The inline reader's git prefix (`+` / `-` / space): drawn as its own cell so
+   a character mark can start at the first character of the line and not at
+   the prefix. */
+.diorama-diff__prefix {
+  user-select: none;
 }
 
 /* The header's change count: +added / −removed, then the mode and the arrows. */

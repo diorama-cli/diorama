@@ -48,6 +48,7 @@ import {
 } from './model.ts'
 import { FILE_ROWS, INLINE_ROWS, SPLIT_ROWS } from './diff-rows.ts'
 import { colorFileRows, colorSplitRows } from './coloring.ts'
+import { pairChanges, type InlineSpan } from './intraline.ts'
 import { layoutGraph } from './graph.ts'
 import { HistoryGraph } from './graphview.tsx'
 
@@ -1098,31 +1099,118 @@ function DiffView({
   )
 }
 
+/**
+ * Where the character-level marks go in the **inline** reader: a row index →
+ * the stretches of that row's text that differ from its partner.
+ *
+ * git prints a change as its deletions and then its insertions, so a run of
+ * deleted rows and the run of added rows after it are one replacement: pair
+ * them by position (the same rule the side-by-side reader draws, contract.md
+ * §23) and ask which characters differ. Offsets are into the row's text
+ * **without** git's `+` / `-` prefix, which the reader draws separately.
+ */
+function useInlineMarks(rows: readonly DiffLine[]): Map<number, InlineSpan[]> {
+  return useMemo(() => {
+    const marks = new Map<number, InlineSpan[]>()
+    let index = 0
+    while (index < rows.length) {
+      const row = rows[index] as DiffLine
+      if (row.tone !== 'del') {
+        index += 1
+        continue
+      }
+      const deleted: number[] = []
+      while (index < rows.length && rows[index]?.tone === 'del') {
+        deleted.push(index)
+        index += 1
+      }
+      const added: number[] = []
+      while (index < rows.length && rows[index]?.tone === 'add') {
+        added.push(index)
+        index += 1
+      }
+      const pairs = pairChanges(
+        deleted.map(at => (rows[at] as DiffLine).text.slice(1)),
+        added.map(at => (rows[at] as DiffLine).text.slice(1)),
+      )
+      pairs.forEach((pair, offset) => {
+        const old = deleted[offset]
+        const next = added[offset]
+        if (old !== undefined && pair.old.length > 0) marks.set(old, pair.old)
+        if (next !== undefined && pair.next.length > 0) marks.set(next, pair.next)
+      })
+    }
+    return marks
+  }, [rows])
+}
+
+/**
+ * A line's text with the changed stretches marked.
+ *
+ * The **text** is drawn, not markup: the inline reader shows git's own line,
+ * which is not source code and gets no token colour (contract.md §5.2), so the
+ * only thing on top of the tone is the `<mark>` around the characters that
+ * actually changed. An empty line keeps a non-breaking space so the row has
+ * its height.
+ */
+function MarkedText({ text, spans, tone }: { text: string; spans: readonly InlineSpan[] | undefined; tone: 'add' | 'del' }) {
+  if (spans === undefined || spans.length === 0) return <>{text === '' ? '\u00a0' : text}</>
+  const nodes: ReactElement[] = []
+  let cursor = 0
+  spans.forEach((span, index) => {
+    if (span.start > cursor) nodes.push(<span key={'plain-' + index}>{text.slice(cursor, span.start)}</span>)
+    nodes.push(
+      <mark key={'mark-' + index} className={`diorama-diff__mark diorama-diff__mark--${tone}`} data-intraline={tone}>
+        {text.slice(span.start, span.end)}
+      </mark>,
+    )
+    cursor = span.end
+  })
+  if (cursor < text.length) nodes.push(<span key="plain-tail">{text.slice(cursor)}</span>)
+  return <>{nodes}</>
+}
+
 /** The inline reader: the unified diff, one row per line, with a gutter. */
 function InlineRows({ rows }: { rows: readonly DiffLine[] }) {
+  const marks = useInlineMarks(rows)
   return (
     <>
-      {rows.map((row, index) => (
-        <div
-          key={index}
-          className={`diorama-diff__line diorama-diff__line--${row.tone}`}
-          data-tone={row.tone}
-          data-line={row.newLine ?? row.oldLine}
-          // A deleted line is not in the file any more: no current-file number,
-          // so the gestures find nothing there (contract.md §3.12).
-          {...(row.newLine === undefined ? {} : { 'data-new-line': row.newLine })}
-        >
-          <span className="diorama-diff__num" aria-hidden="true">
-            {row.oldLine ?? ''}
-          </span>
-          <span className="diorama-diff__num" aria-hidden="true">
-            {row.newLine ?? ''}
-          </span>
-          {/* The unified diff is git's own text, prefix and all: it is not
-              source code, so it keeps its tone colour and no token colour. */}
-          <span className="diorama-diff__code">{row.text === '' ? '\u00a0' : row.text}</span>
-        </div>
-      ))}
+      {rows.map((row, index) => {
+        // A content row's first character is git's `+` / `-` / space prefix;
+        // the marks are offsets into the line without it.
+        const content = row.tone === 'add' || row.tone === 'del'
+        const spans = content ? marks.get(index) : undefined
+        return (
+          <div
+            key={index}
+            className={`diorama-diff__line diorama-diff__line--${row.tone}`}
+            data-tone={row.tone}
+            data-line={row.newLine ?? row.oldLine}
+            // A deleted line is not in the file any more: no current-file number,
+            // so the gestures find nothing there (contract.md §3.12).
+            {...(row.newLine === undefined ? {} : { 'data-new-line': row.newLine })}
+          >
+            <span className="diorama-diff__num" aria-hidden="true">
+              {row.oldLine ?? ''}
+            </span>
+            <span className="diorama-diff__num" aria-hidden="true">
+              {row.newLine ?? ''}
+            </span>
+            {/* The unified diff is git's own text, prefix and all: it is not
+                source code, so it keeps its tone colour and no token colour. */}
+            <span className="diorama-diff__code">
+              {row.text === '' ? '\u00a0' : content ? (
+                <>
+                  <span className="diorama-diff__prefix">{row.text.slice(0, 1)}</span>
+                  <MarkedText text={row.text.slice(1)} spans={spans} tone={row.tone === 'add' ? 'add' : 'del'} />
+                </>
+              ) : (
+                row.text
+              )}
+            </span>
+          </div>
+        )
+      })}
     </>
   )
 }
@@ -1166,7 +1254,12 @@ function WholeFile({ diff, text, path, testId, surface }: { diff: string; text: 
   const highlight = useHighlighter()
   const fileHtml = useFileHtml(text, path, highlight)
   const html = useMemo(
-    () => (highlight === undefined || fileHtml === undefined ? undefined : colorFileRows(body.rows, fileHtml, highlight, path)),
+    () =>
+      highlight === undefined || fileHtml === undefined
+        ? undefined
+        : // Character-level marks: a replaced line's row tone says it changed,
+          // not where in the line (contract.md §5.2, §52).
+          colorFileRows(body.rows, fileHtml, highlight, path, true),
     [body.rows, fileHtml, highlight, path],
   )
   // A run of unchanged lines *after* the last change has no row to sit in
@@ -1315,7 +1408,12 @@ function SplitFile({ diff, text, path, testId, surface }: { diff: string; text: 
   const highlight = useHighlighter()
   const fileHtml = useFileHtml(text, path, highlight)
   const cells = useMemo(
-    () => (highlight === undefined || fileHtml === undefined ? undefined : colorSplitRows(body.rows, fileHtml, highlight, path)),
+    () =>
+      highlight === undefined || fileHtml === undefined
+        ? undefined
+        : // Character-level marks, on both sides of a paired row (contract.md
+          // §5.2, §52).
+          colorSplitRows(body.rows, fileHtml, highlight, path, true),
     [body.rows, fileHtml, highlight, path],
   )
   const trailing = body.gaps.get(body.rows.length)
