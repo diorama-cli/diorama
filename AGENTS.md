@@ -13,7 +13,15 @@
 | 3 | [docs/features.md](docs/features.md) | **有什么**：能力清单与档位（✅ / v1 / 未来 / 不做） |
 | 4 | 最近一档的 `docs/mN/spec.md` | **怎么实现的** + **§6.2 的坑**（见下面 §5） |
 
-最近一档是 [docs/m38/spec.md](docs/m38/spec.md)（**快速打开的排序与高亮**：缺陷修复——`fuzzyMatch` 的
+最近一档是 [docs/m40/spec.md](docs/m40/spec.md)（**字符级 diff 的黄底黑字**：缺陷修复——用户报
+「字符级 diff 有点亮瞎眼」，截图里是纯黄底黑字。那是浏览器对 `<mark>` 的 **UA 默认值**
+（`background: yellow; color: black`）：m39 加了 `.diorama-diff__mark`，`pnpm build` 刷新了
+`apps/web/dist`，但**没重新组装壳** `packages/cli/web/`，而 `assetsRoot()` **优先**它——插件 JS
+是新的、页面 CSS 是旧的。m39 的 e2e 只断言「标记底色不是透明、不等于行底色」，**黄底两条都满足**。
+定稿：**一行 CSS 都没改**（规则本身是对的），重新组装壳，并把断言换成量**样式表负责的那两件事**
+——`color` 必须**继承**自父元素（不是 UA 的黑）、与行底色的**对比度 < 3**（标记是底色的一层加深，
+不是聚光灯）；行内与整文件两档各断言一次。契约 §5.3、§53）；
+上一档是 [docs/m38/spec.md](docs/m38/spec.md)（**快速打开的排序与高亮**：缺陷修复——`fuzzyMatch` 的
 对齐是**贪心**的，`tripo_texture.go` 这个查询把 `t`…`r`…`i`…`p`…`o` 花在**目录** `tripo/` 上，
 只剩 `_texture.go` 落在 basename 里——于是同名文件（58.43）输给更短的 `dto_texture.go`（59.45），
 高亮也只盖住 `_` 之后。定稿是**枚举首字符的每个出现、取分最高的对齐**，另加两条**整段**规则
@@ -243,6 +251,7 @@ scripts/                  生成器（图标表；`pnpm icons` 重新生成）
 | RPC 对某个内核服务一直 `ESERVICE`，日志没有报错 | 服务的 server 半边没被 CLI 选中（`selectPlugins` 的固定清单漏了它） | 新内核服务的四处接线见 §4「新内核服务的『每 mount 一份』接线」 |
 | 改了 `index.html`（或颜色）后 e2e 行为像没生效，`data-scheme` 是 `null` | e2e 的壳来自 `packages/cli/web/`（组装产物），`pnpm build` 不刷新它 | 改了壳 / 样式后跑 `node scripts/assemble-package.mjs` 再测（m9/spec §5.1） |
 | **改了 `ui/src/styles.css` 后页面「样式没变」，而插件代码的改动都在** | 同一条：`assetsRoot()` **优先** `packages/cli/web/`，`pnpm build` 只刷 `apps/web/dist`。插件 JS 走 `/plugins/<id>/?h=`（新），页面 CSS 走组装壳（旧）——testid 齐全、e2e 全绿，只有样式是旧的 | 改样式 = 改 CSS + `node scripts/assemble-package.mjs` + 刷新页面；**别用截图当验证**，给关键样式写计算样式的 e2e（m26/spec §6.5.1） |
+| **diff 里新加的字符标记是一块「黄底黑字」**（`<mark>` 刺眼、暗色主题尤其） | 同一条坑的第二次现形：m39 加了 `.diorama-diff__mark`，`pnpm build` 刷新了 `apps/web/dist`，但**没重新组装壳**，于是浏览器拿到的 CSS 里没有这两条规则，`<mark>` 退回 **UA 默认值**（`background: yellow; color: black`）。高饱和的默认值让「样式丢了」看着像一个新设计 | 改完 `ui/src/styles.css` 一律 `pnpm build` **再** `node scripts/assemble-package.mjs`。给 `<mark>` 这类带 UA 默认样式的元素写 e2e：断言 **`color` 继承自父元素** + **与行底色的对比度 < 3**，不要只写 `not.toBe(transparent)` / `not.toBe(row)`——黄底两条都满足（m40/spec.md） |
 | 新 token 只加了 light，暗色下掉回奇怪的颜色 | `:root` 与 `:root[data-scheme='dark']` 两处必须成对 | 颜色一律进 token 表（contract §5.3）；两处一起加 |
 | 多仓库挂载「变更」里什么都没有 / 服务报 `no usable git repository` | `GitRepoView` 假设了「挂载在仓库里」，并列多仓库时恰好反过来（仓库在挂载里） | 两个方向二选一：仓库**包含**挂载 → `repoPath` 是 `''`；仓库**在**挂载里 → `repoPath` 是它的挂载相对路径（m14/spec §6 坑 2–3）|
 | 内层仓库的文件在外层仓库的变更里也出现一次 | git 对未跟踪目录报的路径**带尾斜杠**（`?? vendor/lib/`），与嵌套表里的 `vendor/lib` 不相等 | 比较嵌套前去掉尾斜杠；`nested` 一律用**挂载**路径（m14/spec §6 坑 4–5）|

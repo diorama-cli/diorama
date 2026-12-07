@@ -1399,7 +1399,7 @@ port = 0                    # 0 = 不开索引页；非 0 = 固定地址
 | `--dio-hover` / `--dio-hover-strong` / `--dio-hover-faint` / `--dio-selected` / `--dio-selected-soft` / `--dio-accent-underline` / `--dio-backdrop` / `--dio-shadow` / `--dio-keycap` | 复合表面：行 hover、选中、活动 tab 下划线、覆盖层背板与阴影、键帽 |
 | `--dio-syn-comment` / `--dio-syn-keyword` / `--dio-syn-string` / `--dio-syn-number` / `--dio-syn-title` / `--dio-syn-builtin` | 语法高亮六色（`code` piece；diff 的整文件 / 双栏读法用**同一组**，§30） |
 | `--dio-added-bg` / `--dio-diff-add-*` / `--dio-diff-del-*` / `--dio-diff-hunk-*` | diff 的加 / 删 / hunk 行（`git-changes`） |
-| `--dio-diff-mark-add-bg` / `--dio-diff-mark-del-bg` | 被替换的行里**真正变了的那几个字符**的底色（v0.26，§52）：行色调的加深版，不另起一套色相 |
+| `--dio-diff-mark-add-bg` / `--dio-diff-mark-del-bg` | 被替换的行里**真正变了的那几个字符**的底色（v0.26，§52）：行色调的加深版，不另起一套色相。它是**底色**，文字色跟着 token 走（`.diorama-diff__mark { color: inherit }`）——深浅两个主题下都与所在行的底色保持一段可分的对比（v0.26 调过值，见 §53） |
 | `--dio-status-modified` / `--dio-status-added` | 变更视图的 M / A 徽标色 |
 | `--dio-hit-bg` / `--dio-reveal-bg` / `--dio-reveal-border` | 搜索命中与跳转高亮带（§3.9） |
 | `--dio-font` / `--dio-mono` | 字体（不算颜色，同属主题可覆盖的 token） |
@@ -3356,6 +3356,11 @@ URL / hash 语义、主题 token 表（新样式只用既有 token，无新 toke
 - **为什么两行按位置配对**。git 把一个变更里的删除全部排在插入之前，所以「第 1 条删除 ↔ 第 1 条插入」
   就是读者眼里的那一对；双栏读法本来就这么画（§23），三档读法于是说的是同一件事。多出来的行
   （纯删除 / 纯插入）**不标**——它没有对手，整行标一遍只是把行色调再说一次。
+- **标记只有底色，文字色跟着 token**（v0.26 调过取值）。第一版 dark 的标记色偏暗（`#1f5130` /
+  `#6b2326`），盖在暗底上是一块发闷的色斑；改成**亮一层**的（`#1a4d2e` / `#7a2e2a`）之后，标记在
+  行底色之上读作「这里」，不与行底色糊成一片。两个主题的取值都要在真实页面上对着行底色看一眼，
+  对比不足就调 token，不要给标记另配文字色——`.diorama-diff__mark` 的 `color: inherit` 是故意的，
+  字符自己的 token 色不能被标记吃掉。
 - **区间是 UTF-16 下标**，与 `Range` 同一套单位；从**没有** `+` / `-` 前缀的正文算起。这是
   契约 §3.12 那条「行内读法 `trim: 1`」的同一件事：前缀不是文件内容。
 - **标记要穿过 HTML 片段**。两个内容读法画的是引擎给的 HTML（§30），所以标记不是包在外面，而是
