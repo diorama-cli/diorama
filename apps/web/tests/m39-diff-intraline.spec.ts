@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import { fixture, startDiorama } from './support.ts'
 
 /**
@@ -43,6 +43,51 @@ function repository(files: Record<string, string>, after: Record<string, string>
   return repo
 }
 
+/**
+ * The mark's paint, read where it is drawn.
+ *
+ * A mark is **only** a background: `.diorama-diff__mark { color: inherit }`
+ * exists so the characters keep whatever colour the token gave them. That rule
+ * is also the thing that tells a styled mark from an **unstyled** one — a
+ * `<mark>` with no rule of its own falls back to the browser's UA default,
+ * which is a saturated yellow background with black text. Asserting only "the
+ * mark's background differs from the row's" passes that: yellow differs from
+ * everything. So the two facts pinned here are the ones the stylesheet is
+ * responsible for — the text colour is **inherited** (never the UA's black)
+ * and the background is a **tint**, not a spotlight.
+ */
+async function markPaint(row: Locator) {
+  return await row.evaluate(node => {
+    const mark = node.querySelector('mark')
+    if (mark === null) throw new Error('no mark in this row')
+    const markStyle = getComputedStyle(mark)
+    const parent = mark.parentElement as Element
+    const rowStyle = getComputedStyle(node)
+    const parse = (value: string): number[] => (value.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number)
+    const luminance = (value: string): number => {
+      const [r = 0, g = 0, b = 0] = parse(value).map(channel => {
+        const c = channel / 255
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+      })
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    const contrast = (a: string, b: string): number => {
+      const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x)
+      return ((hi as number) + 0.05) / ((lo as number) + 0.05)
+    }
+    return {
+      /** The mark's own background. */
+      background: markStyle.backgroundColor,
+      /** What it inherits from (the row, or the token span inside it). */
+      parentColor: getComputedStyle(parent).color,
+      /** The mark's text colour — must be the parent's, not the UA's black. */
+      color: markStyle.color,
+      /** How far the mark's background sits from the row's: a tint, not a spotlight. */
+      contrast: contrast(markStyle.backgroundColor, rowStyle.backgroundColor),
+    }
+  })
+}
+
 const BEFORE = ['const total = count + 1', 'const other = 0', ''].join('\n')
 const AFTER = ['const total = amount + 1', 'const other = 0', ''].join('\n')
 
@@ -67,6 +112,19 @@ test('diff: the inline reader marks the characters that changed, not the whole l
 
     // The unchanged line carries no mark at all.
     await expect(inline.locator('[data-tone="context"] mark')).toHaveCount(0)
+
+    // The mark is a **tint of its own row** in this reader too, not the
+    // browser's default `<mark>`: the inline reader draws git's text, so the
+    // row is the only colour the characters have and the mark must not take
+    // it away. (This is the reader a reader of the changes view sees first,
+    // and the one a stale page shell gets wrong — a yellow box with black
+    // letters, docs/m40/spec.md.)
+    for (const tone of ['del', 'add']) {
+      const paint = await markPaint(inline.locator('[data-tone="' + tone + '"]'))
+      expect(paint.background).not.toBe('rgba(0, 0, 0, 0)')
+      expect(paint.contrast).toBeLessThan(3)
+      expect(paint.color).toBe(paint.parentColor)
+    }
   } finally {
     await server.stop()
     repo.dispose()
@@ -91,19 +149,15 @@ test('diff: the whole-file reader marks the change on top of the token colour', 
     // force: the token keeps its colour and the mark adds a background.
     await expect(added.locator('.hljs-string mark[data-intraline="add"]')).toHaveCount(1)
 
-    const paint = await added.evaluate(row => {
-      const mark = row.querySelector('mark')
-      if (mark === null) throw new Error('no mark')
-      return {
-        mark: getComputedStyle(mark).backgroundColor,
-        row: getComputedStyle(row).backgroundColor,
-        token: getComputedStyle(row.querySelector('.hljs-string') as Element).color,
-      }
-    })
-    expect(paint.mark).not.toBe('rgba(0, 0, 0, 0)')
-    expect(paint.mark).not.toBe(paint.row)
-    // The token colour is still the string's, not the row's.
-    expect(paint.token.length).toBeGreaterThan(0)
+    const paint = await markPaint(added)
+    // The mark is drawn, and drawn as a **tint** of the row it sits in.
+    expect(paint.background).not.toBe('rgba(0, 0, 0, 0)')
+    expect(paint.contrast).toBeLessThan(3)
+    // ...and it did **not** fall back to the browser's own `<mark>` (a
+    // saturated yellow with black text): the characters keep the string's
+    // colour, which is what `color: inherit` is there for.
+    expect(paint.color).toBe(paint.parentColor)
+    expect(paint.background).not.toBe('rgb(255, 255, 0)')
   } finally {
     await server.stop()
     repo.dispose()
