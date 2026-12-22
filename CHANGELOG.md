@@ -3,6 +3,27 @@
 Every published version of `@diorama-cli/diorama`, newest first. Generated from
 the commit log by `pnpm release` — see [docs/release.md](docs/release.md).
 
+## 0.0.13 (2026-12-22)
+
+### Features
+
+- **git:** discover repositories created after the mount
+- **git-changes:** mark the characters that actually changed in a diff
+
+### Fixes
+
+- **git-changes:** the character marks are a tint of the row, not a yellow box
+
+### Documentation
+
+- **release:** file the 0.0.13 change lists under their version
+
+### Other
+
+- discover repositories created after the mount
+- Merge branch 'fix/diff-mark-styles'
+- the diff readers mark the characters that changed
+
 ## 0.0.12 (2026-11-23)
 
 ### Fixes
