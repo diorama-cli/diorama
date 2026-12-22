@@ -112,7 +112,11 @@ export async function serveGateway(options: GatewayServeOptions): Promise<Stoppa
   const pluginHost = (ids: readonly string[], breakPlugin?: string): Promise<PluginHost> => {
     if (loading !== undefined) return loading
     loading = (async () => {
-      const created = await createPluginHost(log)
+      // RPC broadcast frames (contract.md §4): a plugin's per-mount events go
+      // to the pages connected to *that* mount; the gateway owns the channels.
+      const created = await createPluginHost(log, {
+        broadcast: (mountId, topic, payload) => mounts.broadcast(mountId, topic, payload),
+      })
       // `fs`, `git` and `search` are kernel services every mount needs
       // (contract.md §3.1, §3.2, §3.9). A client piece of the same name (the
       // `search-view` piece) is not one of them.

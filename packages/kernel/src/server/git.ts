@@ -36,6 +36,7 @@ import type { MountInfo, Mounts } from './plugins.ts'
 import {
   DEFAULT_GIT_MAX_DEPTH,
   discoverRepositories,
+  RepositoryWatcher,
 } from './repos.ts'
 
 declare module 'cordis' {
@@ -968,16 +969,38 @@ export class GitService {
   readonly root: string
 
   /** Every repository, shallowest first (contract.md §3.2). */
-  readonly views: readonly GitRepoView[]
+  private currentViews: readonly GitRepoView[]
 
   /** The walk stopped early (depth/limit): the list is a prefix. */
-  readonly truncated: boolean
+  private currentTruncated: boolean
+
+  /** Every repository right now, shallowest first. */
+  get views(): readonly GitRepoView[] {
+    return this.currentViews
+  }
+
+  /** The discovery walk stopped early (depth/limit). */
+  get truncated(): boolean {
+    return this.currentTruncated
+  }
 
   constructor(root: string, views: readonly GitRepoView[], truncated = false) {
     if (views.length === 0) throw gitError('ENOTREPO', `the mount ${root} contains no git repository`)
     this.root = resolve(root)
-    this.views = views
-    this.truncated = truncated
+    this.currentViews = views
+    this.currentTruncated = truncated
+  }
+
+  /**
+   * Replace the discovered repositories (contract.md §3.2, v0.29): a
+   * repository created or removed after the mount is noticed by the watcher,
+   * and the same service answers for the new set. An empty set is refused —
+   * a service that lost every repository is withdrawn by its owner instead.
+   */
+  update(views: readonly GitRepoView[], truncated = false): void {
+    if (views.length === 0) throw gitError('ENOTREPO', `the mount ${this.root} contains no git repository`)
+    this.currentViews = views
+    this.currentTruncated = truncated
   }
 
   /** The methods the RPC channel may proxy (contract.md §4). */
@@ -1103,17 +1126,94 @@ export const gitHalf = {
     root.diorama.mounts.onMount((mountCtx, info) => {
       const ctx = mountCtx as unknown as MountFiberContext
       if (typeof ctx.plugin !== 'function') return
+      let closed = false
+      let watcher: RepositoryWatcher | undefined
+      let releaseService: (() => void) | undefined
+      const stop = (): void => {
+        closed = true
+        watcher?.close()
+        watcher = undefined
+        releaseService?.()
+        releaseService = undefined
+      }
       void (async () => {
         try {
           const fiber = ctx.plugin?.({
             name: `git:${info.mountId}`,
             async apply(inner: MountFiberContext) {
-              const service = await openMount(info)
-              if ('reason' in service) {
-                console.error(`[mount:${info.mountId}] git: ${service.reason}`)
+              const config = info.config?.git
+              let service: GitService | undefined
+              let key: string | undefined
+              let reportedReason: string | undefined
+              let settled = false
+              const announce = (repos: GitRepoInfo[]): void => {
+                if (!settled || closed) return
+                root.diorama.mounts.broadcast(info.mountId, 'git.repos', { repos })
+              }
+              const reconcile = async (): Promise<void> => {
+                if (closed) return
+                const discovered = await discoverMount(info)
+                if (closed) return
+                if ('reason' in discovered) {
+                  if (service !== undefined) {
+                    releaseService?.()
+                    releaseService = undefined
+                    service = undefined
+                  }
+                  if (discovered.reason !== reportedReason) {
+                    console.error(`[mount:${info.mountId}] git: ${discovered.reason}`)
+                    reportedReason = discovered.reason
+                  }
+                  if (key !== undefined && key !== '') announce([])
+                  key = ''
+                  settled = true
+                  return
+                }
+                reportedReason = undefined
+                const nextKey = `${discovered.views.map(view => `${view.repoPath}\u0001${view.repoRoot}`).join('\u0000')}|${discovered.truncated ? '1' : '0'}`
+                const changed = key !== nextKey
+                if (service === undefined) {
+                  const created = new GitService(info.root, discovered.views, discovered.truncated)
+                  try {
+                    const result = inner.provide?.('git', created)
+                    releaseService = typeof result === 'function' ? (result as () => void) : undefined
+                  } catch (error) {
+                    console.error(`[mount:${info.mountId}] git: ${(error as Error)?.message ?? String(error)}`)
+                    return
+                  }
+                  service = created
+                } else if (changed) {
+                  service.update(discovered.views, discovered.truncated)
+                }
+                if (changed) announce(service.repos())
+                key = nextKey
+                settled = true
+              }
+              if (info.config?.watch?.enabled === false) {
+                await reconcile()
                 return
               }
-              provideGit(inner, service.service)
+              const created = new RepositoryWatcher({
+                root: info.root,
+                ignore: config?.ignore ?? info.config?.ignore,
+                maxDepth: config?.maxDepth,
+                onChange: reconcile,
+                onError: error => {
+                  console.error(`[mount:${info.mountId}] git: ${(error as Error)?.message ?? String(error)}`)
+                  // No `git` binary on PATH: every rescan would fail the same
+                  // way. Stop watching until the mount is created again.
+                  if (error instanceof GitProcessError && error.code === 'ENOENT') {
+                    watcher?.close()
+                    watcher = undefined
+                  }
+                },
+              })
+              watcher = created
+              if (closed) {
+                created.close()
+                return
+              }
+              await created.start()
             },
           })
           // A PENDING fiber is not a failure: `apply` runs once the probe answers.
@@ -1122,6 +1222,7 @@ export const gitHalf = {
           console.error(`[mount:${info.mountId}] git: ${(error as Error).message}`)
         }
       })()
+      return stop
     })
   },
 }
@@ -1132,6 +1233,13 @@ export const gitHalf = {
  * `git` service at all**, which is how a plugin detects the capability.
  */
 export async function openMount(info: MountInfo): Promise<{ service: GitService } | { reason: string }> {
+  const discovered = await discoverMount(info)
+  if ('reason' in discovered) return { reason: discovered.reason }
+  return { service: new GitService(info.root, discovered.views, discovered.truncated) }
+}
+
+/** The views a mount currently offers, or why it offers none. */
+async function discoverMount(info: MountInfo): Promise<{ views: GitRepoView[]; truncated: boolean } | { reason: string }> {
   const config = info.config?.git
   // A repository above the mount is *also* a repository of the mount (the
   // mount is a subdirectory of it, contract.md §3.2 since v0.5). The walk finds
@@ -1170,7 +1278,7 @@ export async function openMount(info: MountInfo): Promise<{ service: GitService 
     }
   }
   if (views.length === 0) return { reason: `no usable git repository in ${info.root}` }
-  return { service: new GitService(info.root, views, found.truncated) }
+  return { views, truncated: found.truncated }
 }
 
 /**
@@ -1192,9 +1300,4 @@ async function enclosingRepository(dir: string): Promise<string | undefined> {
 interface MountFiberContext {
   plugin?(plugin: object): PromiseLike<unknown> | undefined
   provide?(name: string, value: unknown): unknown
-}
-
-/** Provide the service on a context (the mount fiber rolls it back on unmount). */
-function provideGit(ctx: MountFiberContext, service: GitService): void {
-  ctx.provide?.('git', service)
 }

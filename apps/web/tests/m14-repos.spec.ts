@@ -288,3 +288,56 @@ test('git: a commit picked in a subdirectory repository opens in that repository
     root.dispose()
   }
 })
+
+test('git: a repository created after the mount appears in the changes and history views', async ({ page }) => {
+  const root = fixture()
+  // A directory with no repository at all: the mount has no `git` service and
+  // the two git views are not registered (contract.md §3.2).
+  const server = await startDiorama(root.root)
+  try {
+    await page.goto(server.url)
+    await waitForPage(page)
+    const tabs = page.getByTestId('sidebar-switcher').getByRole('tab')
+    await expect(tabs).toHaveCount(2)
+    await expect(page.getByTestId('sidebar-switcher').locator('[data-view="changes"]')).toHaveCount(0)
+
+    // A repository is created **after** the mount was served: the server's
+    // watcher notices it and pushes `git.repos` (contract.md §3.2, §4), so the
+    // views appear without a reload.
+    repoAt(join(root.root, 'sub'), 'new.txt')
+    await expect(tabs).toHaveCount(4)
+    await page.getByTestId('sidebar-switcher').locator('[data-view="changes"]').click()
+    const changes = page.getByTestId('git-changes')
+    await expect(changes).toContainText('new.txt')
+    await page.getByTestId('sidebar-switcher').locator('[data-view="history"]').click()
+    await expect(page.getByTestId('git-history-repo')).toHaveAttribute('data-repo', 'sub')
+    await expect(page.getByTestId('git-history-commit')).toHaveCount(1)
+  } finally {
+    await server.stop()
+    root.dispose()
+  }
+})
+
+test('git: a repository added to a mounted directory joins the existing groups', async ({ page }) => {
+  const root = fixture()
+  repoAt(join(root.root, 'apps', 'api'), 'a.txt')
+  const server = await startDiorama(root.root)
+  try {
+    await page.goto(server.url)
+    await waitForPage(page)
+    await page.getByTestId('sidebar-switcher').locator('[data-view="changes"]').click()
+    await expect(page.getByTestId('git-changes')).toContainText('a.txt')
+
+    repoAt(join(root.root, 'apps', 'web'), 'b.txt')
+    await expect(page.getByTestId('git-changes')).toContainText('b.txt')
+    await expect(page.getByTestId('git-changes')).toContainText('2 个仓库')
+    await page.getByTestId('sidebar-switcher').locator('[data-view="history"]').click()
+    await expect(page.getByTestId('git-history-picker')).toHaveCount(1)
+    await page.getByTestId('git-history-picker').selectOption('apps/web')
+    await expect(page.getByTestId('git-history-repo')).toHaveAttribute('data-repo', 'apps/web')
+    await expect(page.getByTestId('git-history-commit')).toHaveCount(1)
+  } finally {
+    await server.stop()
+    root.dispose()
+  }
+})

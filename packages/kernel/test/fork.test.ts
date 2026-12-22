@@ -271,3 +271,91 @@ test('fork: each mount of one repository gets its own git, and the root gets non
   await outer.dispose()
   await host.dispose()
 })
+
+test('fork: git appears when a repository is created under a mounted directory', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'di-git-late-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'plain.txt'), 'x\n')
+  const broadcasts: string[] = []
+  const host = await createPluginHost(() => {}, {
+    broadcast: (mountId, topic) => broadcasts.push(`${mountId}:${topic}`),
+  })
+  t.after(() => host.dispose())
+  await host.load([fsHalf, gitHalf])
+  const tree = await forkMount(host, { root: dir, mountId: 'late', config: defaultConfig() })
+  t.after(() => tree.dispose())
+  const gitOf = (ctx: Context): GitService | undefined =>
+    (ctx as unknown as { get(name: string): unknown }).get('git') as GitService | undefined
+
+  // Nothing yet: the mount has no `git` service at all.
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.equal(gitOf(tree.ctx), undefined)
+  assert.deepEqual(broadcasts, [])
+
+  const repo = join(dir, 'sub')
+  mkdirSync(repo)
+  writeFileSync(join(repo, 'a.txt'), 'a\n')
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'init', '-q', '-b', 'main'], { cwd: repo })
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'add', '-A'], { cwd: repo })
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'first'], { cwd: repo })
+
+  const started = Date.now()
+  while (gitOf(tree.ctx) === undefined) {
+    if (Date.now() - started > 8000) throw new Error('git service did not appear after the repository was created')
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  const service = gitOf(tree.ctx)!
+  assert.deepEqual(service.repos().map(entry => entry.path), ['sub'])
+  // The event is announced once the service is up, not during the first pass.
+  assert.deepEqual(broadcasts, ['late:git.repos'])
+
+  // Removing the mount takes the service away.
+  await tree.dispose()
+  assert.equal(gitOf(tree.ctx), undefined)
+})
+
+test('fork: an existing git service is updated and announced when a repository is added', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'di-git-more-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const run = (...args: string[]): void => {
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: dir })
+  }
+  writeFileSync(join(dir, 'top.txt'), 'x\n')
+  run('init', '-q', '-b', 'main')
+  run('add', '-A')
+  run('commit', '-q', '-m', 'base')
+  const broadcasts: { mountId: string; topic: string; payload: unknown }[] = []
+  const host = await createPluginHost(() => {}, {
+    broadcast: (mountId, topic, payload) => broadcasts.push({ mountId, topic, payload }),
+  })
+  t.after(() => host.dispose())
+  await host.load([fsHalf, gitHalf])
+  const tree = await forkMount(host, { root: dir, mountId: 'more', config: defaultConfig() })
+  t.after(() => tree.dispose())
+  const gitOf = (ctx: Context): GitService | undefined =>
+    (ctx as unknown as { get(name: string): unknown }).get('git') as GitService | undefined
+  const started = Date.now()
+  while (gitOf(tree.ctx) === undefined) {
+    if (Date.now() - started > 5000) throw new Error('git service did not appear')
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  const service = gitOf(tree.ctx)!
+  assert.deepEqual(service.repos().map(entry => entry.path), [''])
+
+  const inner = join(dir, 'vendor', 'lib')
+  mkdirSync(inner, { recursive: true })
+  writeFileSync(join(inner, 'lib.txt'), 'l\n')
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'init', '-q', '-b', 'main'], { cwd: inner })
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'add', '-A'], { cwd: inner })
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'first'], { cwd: inner })
+
+  const until = Date.now() + 8000
+  while (service.repos().length < 2) {
+    if (Date.now() > until) throw new Error('the new repository was not discovered')
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  assert.deepEqual(service.repos().map(entry => entry.path), ['', 'vendor/lib'])
+  const announced = broadcasts.find(entry => entry.topic === 'git.repos')
+  assert.ok(announced !== undefined, JSON.stringify(broadcasts))
+  assert.deepEqual((announced.payload as { repos: { path: string }[] }).repos.map(repo => repo.path), ['', 'vendor/lib'])
+})

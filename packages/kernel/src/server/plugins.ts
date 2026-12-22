@@ -40,6 +40,8 @@ export interface MountInfo {
 export interface Mounts {
   onMount(cb: (mountCtx: Context, info: MountInfo) => (() => void) | void): () => void
   list(): MountInfo[]
+  /** Push one event to every page connected to a mount (contract.md §4). */
+  broadcast(mountId: string, topic: string, payload: unknown): void
   /** Kernel-internal: register a forked mount (plugin code never calls this). */
   __mount(mountCtx: Context, info: MountInfo): () => void
 }
@@ -95,7 +97,9 @@ interface LoadedFiber {
  * one is applied when that mount forks. Unmount runs each callback's disposer
  * and forgets the mount (contract.md §2.5).
  */
-export function createMounts(): {
+export function createMounts(
+  broadcast: (mountId: string, topic: string, payload: unknown) => void = () => {},
+): {
   face: DioramaFace
   mount(mountCtx: Context, info: MountInfo): () => void
 } {
@@ -162,6 +166,9 @@ export function createMounts(): {
         }
       },
       list: () => [...mounted.values()],
+      broadcast: (mountId, topic, payload) => {
+        broadcast(mountId, topic, payload)
+      },
       __mount: mount,
     },
   }
@@ -272,7 +279,10 @@ export interface PluginHost {
 }
 
 /** Create the root context, its `ctx.diorama` face and the timer service. */
-export async function createPluginHost(log: (message: string) => void): Promise<PluginHost> {
+export async function createPluginHost(
+  log: (message: string) => void,
+  options: { broadcast?: (mountId: string, topic: string, payload: unknown) => void } = {},
+): Promise<PluginHost> {
   const root = new Context() as unknown as Context & CordisSurface
   // Timers as services (`ctx.timer.debounce` and friends). Installed first so a
   // plugin may `inject: ['timer']`; every timer an effect creates is disposed
@@ -280,7 +290,7 @@ export async function createPluginHost(log: (message: string) => void): Promise<
   await loadPlugins(root, [TimerService], log)
   // `ctx.diorama` exists before any plugin applies, so a service plugin can
   // register on `mounts` during its own `apply` (contract.md §2.5).
-  const mounts = createMounts()
+  const mounts = createMounts(options.broadcast)
   root.provide('diorama', mounts.face)
   return {
     root,
@@ -424,9 +434,11 @@ export async function bootPlugins(options: {
   /** Effective configuration for this mount (contract.md §4.1). */
   config?: EffectiveConfig
   log?: (message: string) => void
+  /** Push one event to a mount's pages (contract.md §4). */
+  broadcast?: (mountId: string, topic: string, payload: unknown) => void
 }): Promise<ServerTree> {
   const log = options.log ?? ((message: string) => console.error(message))
-  const host = await createPluginHost(log)
+  const host = await createPluginHost(log, options.broadcast === undefined ? {} : { broadcast: options.broadcast })
   const failures = await host.load(options.plugins)
   const tree = await forkMount(host, { root: options.root, mountId: options.mountId, config: options.config, log })
   return {

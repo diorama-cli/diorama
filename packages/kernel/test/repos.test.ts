@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { GitRepoView, GitService, openMount } from '../src/server/git.ts'
-import { discoverRepositories, nestedPaths } from '../src/server/repos.ts'
+import { discoverRepositories, nestedPaths, RepositoryWatcher } from '../src/server/repos.ts'
+import { defaultConfig } from '../src/server/config.ts'
 
 /**
  * Several repositories under one mount (contract.md §3.2, v0.10): side by side,
@@ -34,6 +35,37 @@ function scratch(t: { after(fn: () => void): void }): string {
   const root = mkdtempSync(join(tmpdir(), 'diorama-repos-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   return root
+}
+
+/** Wait until `predicate` holds, or fail after `timeout` ms. */
+async function until(predicate: () => boolean, timeout = 5000): Promise<void> {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeout) throw new Error('timed out waiting for the repository watcher')
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+
+/** Watch a mount and keep the repositories the last rescan saw. */
+function watching(root: string, options: { maxDepth?: number } = {}): {
+  watcher: RepositoryWatcher
+  repos: () => string[]
+} {
+  let repos: string[] = []
+  const base = defaultConfig()
+  const config = options.maxDepth === undefined ? base : { ...base, git: { ...base.git, maxDepth: options.maxDepth } }
+  const watcher = new RepositoryWatcher({
+    root,
+    debounceMs: 20,
+    ...(options.maxDepth === undefined ? {} : { maxDepth: options.maxDepth }),
+    onChange: async () => {
+      const opened = await openMount({ mountId: 'm', root, config } as never)
+      repos = 'service' in opened ? opened.service.repos().map(repo => repo.path) : []
+    },
+  })
+  return { watcher, repos: () => repos }
 }
 
 test('repos: side-by-side repositories are all found, shallowest first', async t => {
@@ -187,4 +219,76 @@ test('git: repos() is proxyable and carries the truncation flag', async () => {
   const svc = new GitService('/tmp/x', [view], true)
   assert.deepEqual(svc.repos(), [{ path: '', truncated: true }])
   assert.ok(svc.describe().some(entry => entry.name === 'repos'))
+})
+
+test('watcher: a repository created after start is noticed', async t => {
+  const root = scratch(t)
+  writeFileSync(join(root, 'plain.txt'), 'x\n')
+  const { watcher, repos } = watching(root)
+  t.after(() => watcher.close())
+  await watcher.start()
+  assert.deepEqual(repos(), [])
+  initRepo(join(root, 'sub'))
+  await until(() => repos().includes('sub'))
+  assert.deepEqual(repos(), ['sub'])
+})
+
+test('watcher: a nested repository created inside an existing one is noticed', async t => {
+  const root = scratch(t)
+  initRepo(root)
+  const { watcher, repos } = watching(root)
+  t.after(() => watcher.close())
+  await watcher.start()
+  assert.deepEqual(repos(), [''])
+  initRepo(join(root, 'vendor', 'lib'))
+  await until(() => repos().includes('vendor/lib'))
+  assert.deepEqual(repos(), ['', 'vendor/lib'])
+})
+
+test('watcher: a repository in an ignored directory is not reported', async t => {
+  const root = scratch(t)
+  const { watcher, repos } = watching(root)
+  t.after(() => watcher.close())
+  await watcher.start()
+  initRepo(join(root, 'node_modules', 'dep'))
+  await delay(150)
+  assert.deepEqual(repos(), [])
+})
+
+test('watcher: maxDepth bounds what it watches', async t => {
+  const root = scratch(t)
+  const { watcher, repos } = watching(root, { maxDepth: 1 })
+  t.after(() => watcher.close())
+  await watcher.start()
+  initRepo(join(root, 'a', 'b'))
+  await delay(150)
+  assert.deepEqual(repos(), [])
+  initRepo(join(root, 'c'))
+  await until(() => repos().includes('c'))
+})
+
+test('watcher: close() stops watching', async t => {
+  const root = scratch(t)
+  const { watcher, repos } = watching(root)
+  await watcher.start()
+  watcher.close()
+  assert.equal(watcher.watchedDirectories, 0)
+  initRepo(join(root, 'sub'))
+  await delay(150)
+  assert.deepEqual(repos(), [])
+})
+
+test('git: update() replaces the repository set, refusing an empty one', async t => {
+  const root = scratch(t)
+  initRepo(join(root, 'one'))
+  const opened = await openMount({ mountId: 'm', root, config: undefined } as never)
+  assert.ok('service' in opened, JSON.stringify(opened))
+  const svc = opened.service
+  assert.deepEqual(svc.repos().map(repo => repo.path), ['one'])
+  initRepo(join(root, 'two'))
+  const again = await openMount({ mountId: 'm', root, config: undefined } as never)
+  assert.ok('service' in again, JSON.stringify(again))
+  svc.update(again.service.views, again.service.truncated)
+  assert.deepEqual(svc.repos().map(repo => repo.path), ['one', 'two'])
+  assert.throws(() => svc.update([], false), /ENOTREPO/)
 })
