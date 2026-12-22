@@ -318,11 +318,17 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   // client half, so `--plugins` (a client-graph selection) can neither add nor
   // remove them (contract.md §3.1, §3.2, §3.9).
   const serverIds = [...new Set(['fs', 'git', 'search', 'lsp', ...config.plugins])]
+  // Broadcast frames (contract.md §4): the server (and its RPC channel) is
+  // created after the tree boots, so the channel is looked up per event.
+  let mountServerForBroadcast: ReturnType<typeof createMountServer> | undefined
   const tree = await bootPlugins({
     plugins: await selectPlugins(serverIds, options.breakPlugin),
     root,
     mountId,
     config,
+    broadcast: (id, topic, payload) => {
+      if (id === mountId) mountServerForBroadcast?.channel.broadcast(topic, payload)
+    },
   })
   const clientEntries = new Map(manifest.plugins.map(plugin => [plugin.id, plugin.clientEntry]))
 
@@ -347,6 +353,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     dispatcher: withSubscriptions(createDispatcher(proxyable), proxyable),
     manifest,
   })
+  mountServerForBroadcast = mountServer
   const server = mountServer.server
   let port: number
   try {

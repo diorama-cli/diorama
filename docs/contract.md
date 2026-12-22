@@ -25,7 +25,8 @@
 > 搜索的性能——已解码文本缓存、`indexOf` 快路径与可选的 ripgrep 窄化（§3.9、§49、§50）。
 > **`0.0.12`**：diff 双栏的长行在自己那一栏里划动（§51）；快速打开先排完全匹配、
 > 高亮覆盖整条查询（§52）。
-> **下一个 `0.0.x`（未发版）**：diff 里被换掉的那一行标出**真正不同的字符**（§5.2、§53）。
+> **下一个 `0.0.x`（未发版）**：diff 里被换掉的那一行标出**真正不同的字符**（§5.2、§53）；
+> 挂载后新建的仓库也被发现——服务端监听目录并广播 `git.repos`（§3.2、§3.5、§4、§54）。
 > 契约先行：这份文档是内核与插件之间的唯一约定，改它 = 破环变更。
 >
 > **状态：v0.0.12 已定稿。** v0.1 → v0.2 的差异是 M1 决策（§12），v0.2 → v0.3 是 M2 决策（§13），
@@ -36,7 +37,7 @@
 > v0.8 → v0.9 是主题切换（`ctx.theme` + `theme` piece）的决策（§19），此后按「发版才升号」
 > 记录，`0.0.3` 是 §20–§22、`0.0.4` 是 §23–§31、`0.0.6` 是 §32–§36、`0.0.7` 是 §37–§39、
 > `0.0.8` 是 §40、`0.0.9` 是 §41、`0.0.10` 是 §42–§44、`0.0.11` 是 §45–§50、
-> `0.0.12` 是 §51–§52、下一个 `0.0.x` 是 §53。
+> `0.0.12` 是 §51–§52、下一个 `0.0.x` 是 §53–§54。
 > 内核契约版本 `0.0.12`（pre-1.0 阶段每次破环只升 `0.0.x` 的数字），
 > 所有插件声明 `contract: ">=0.0.12 <0.1.0"`；内核**已启用**范围检查（§6）。
 
@@ -234,7 +235,8 @@ interface FsService {
 
 git 的**只读**视图。**一个挂载目录里的每一个仓库**都在这里（v0.10）：并列的多个、外层仓库里
 嵌套的仓库，都在同一个服务里按仓库区分。**一个仓库都没有时才不存在**（在 `onMount` 里探测），
-其它插件必须 `inject: { optional: ['git'] }` 或做能力检测。**不提供任何写操作**（无 commit /
+但挂载**之后**新出现的仓库也算数（§3.2「存在性」）：服务随仓库出现而提供、随仓库集合变化而
+更新。其它插件必须 `inject: { optional: ['git'] }` 或做能力检测。**不提供任何写操作**（无 commit /
 stage / checkout；`showCommit` 是**读**一个提交，不是建提交）。
 
 ```ts
@@ -371,6 +373,15 @@ interface GitService {
   `git rev-parse --show-toplevel` 找到的**包含**挂载的那个仓库（挂载是它的子目录时）。
   一个仓库都没有，或机器上没有 `git` → 该 mount **不 provide `git`**，日志一条原因
   （`[mount:<id>] git: …`）。
+- **仓库会后来出现（v0.29，未发版）**：挂载时没有仓库、或之后在挂载目录下新建仓库（`git init`、
+  把仓库移进来、嵌套仓库出现），**不需要重新挂载**。服务端按发现走查的那批目录监听文件系统
+  （目录自身一层，不递归；`[watch] enabled = false` 时关闭；沿用 `[git] maxDepth` / `ignore`）：
+  - 初始无仓库、后来发现仓库 → **动态 provide `ctx.git`**，`repos()` 从此有内容；
+  - 已有服务、仓库集合变化 → 同一个服务实例**更新** `repos()`（`status` / `log` 等随之使用新集合）；
+  - 仓库集合**清空** → 撤回 `ctx.git`（服务只在至少有一个仓库时存在）；
+  - 每次变化向该 mount 的页面广播 RPC 事件 `git.repos`（payload `{ repos: GitRepoInfo[] }`，§4）；
+    无变化不广播。初始发现发生在 `onMount`，**不广播**（页面还没连上，之后用 `git.repos()` 读）。
+  - 机器上没有 `git` 时不做仓库监听（否则每次事件都会再失败一次）。
 - **仓库之间不重叠**：外层仓库的 `status` / `diff` / `showCommit` **不报**嵌套在它里面的仓库的
   文件（对它是未跟踪目录或 submodule），那些文件由内层仓库自己报。所以
   `status()` 的并集没有重复，`repo` 字段指明每一行属于谁。
@@ -579,12 +590,17 @@ interface Mounts {
   /** 每个 mount 调用一次；返回值是该 mount 上的 disposer（§2.5 时机）。 */
   onMount(cb: (mountCtx: Context, info: MountInfo) => (() => void) | void): () => void
   list(): MountInfo[]
+  /** 向这个 mount 已连接的页面推一条广播事件（§4）；没有页面时是 no-op。 */
+  broadcast(mountId: string, topic: string, payload: unknown): void
 }
 ```
 
 - `info` 在 `onMount` 时已完整（含 `port` / `url`）；`info.root` 不可变。
 - 返回的 disposer 在该目录卸下时执行，顺序见 §2.5。
 - `list()` 返回**全部** mount（跨目录可见）；插件若只需自己的目录，用子 ctx 上的 `ctx.mountId`。
+- `broadcast(mountId, topic, payload)`（v0.29，未发版）：服务插件把自己的事件（例如 `git.repos`，
+  §3.2）推给该 mount 的页面，走 §4 的广播帧；页面用 `RpcClient.on(topic, …)` 订阅。只有该 mount 的
+  页面收得到，别的 mount 不受影响；没有页面连接时丢弃（不排队，页面连上后自己读一次状态）。
 - 服务的**实例化**只发生在 `onMount` 回调里（§2.5）；插件不得自己触发挂载——挂载由控制面
   （§7）驱动。
 - `ctx.diorama` 挂在 **root ctx**：`{ name, contract, mounts }`。子 ctx 可读它。
@@ -1163,6 +1179,16 @@ interface LspService {
   两次以上）。只重订阅是不够的——断网期间磁盘上的改动**没有事件**，所以每个把服务端状态派生
   到界面的读者（文件树、内容区、变更视图、页面壳的降级状态）都要在此时重读一次。
 
+**服务端广播（v0.29，未发版）**
+
+- 服务插件可以经 `ctx.diorama.mounts.broadcast(mountId, topic, payload)`（§3.5）向**该 mount 的**
+  页面推一条事件，帧形状不变（`{ type: 'event', topic, payload }`，不带 `session`），页面用
+  `mountCtx.rpc.on(topic, listener)` 订阅。只有该 mount 的页面收得到。
+- 事件**不重放**：没有页面时丢弃，断线期间的也不补。读者在订阅后先读一次状态，并在
+  `onReconnect` 里重读（与 `fs.watch` 同一套约定）。
+- 目前内置的 topic：`mount.state`（§11.1）、`git.repos`（§3.2，仓库集合变化，payload
+  `{ repos: GitRepoInfo[] }`）。
+
 **与 M0 的关系**：M0 的 `GET /api/fs/list`、`/api/fs/read` **删除**。`/plugin.json`、`/plugins/<id>.js`、`/__diorama__/*` 仍是 HTTP。
 
 **插件自己的运行时文件（v0.12，§27）**：`GET /plugins/<id>/<path>` 从**该插件半边所在的目录**
@@ -1253,7 +1279,7 @@ port = 0                    # 0 = 不开索引页；非 0 = 固定地址
 | `plugins` | string[] | 全部内置**客户端**插件 | 等价 `--plugins`；未知 id → fail loud。`fs` / `git` 是内核服务（§3.1、§3.2），不在这个清单里，每个 mount 都自动加载 |
 | `ignore` | string[] | `[".git", "node_modules"]` | 隐藏规则；`[]` 或 `--all` 表示不隐藏 |
 | `watch.debounceMs` | integer 0–60000 | `300` | `fs.watch` 的合并窗口 |
-| `watch.enabled` | boolean | `true` | `false` 时 `fs.watch` 立即返回空 disposer（不监听） |
+| `watch.enabled` | boolean | `true` | `false` 时 `fs.watch` 立即返回空 disposer（不监听），仓库集合也不再监听（§3.2） |
 | `watch.maxDirectories` | integer 1–4096 | `64` | 每个 mount 同时监听的目录上限（§3.1） |
 | `git.maxDepth` | integer 0–64 | `3` | 从挂载根向下找 `.git` 的层数；0 = 只看挂载根（§3.2） |
 | `git.maxRepos` | integer 1–4096 | `32` | 一个挂载最多报多少个仓库；到上限时 `repos()` 的 `truncated` 为 true |
@@ -3370,6 +3396,38 @@ URL / hash 语义、主题 token 表（新样式只用既有 token，无新 toke
   `test/coloring.test.ts`（标记穿过标签与实体、单侧行不标）；e2e
   `apps/web/tests/m39-diff-intraline.spec.ts` 三档各一条——行内只标那个词且前缀在标记外、整文件里
   `<mark>` 在 `.hljs-string` **里面**且底色与行底色不同、双栏两侧各标各的。
+
+## 54. `0.0.12` 之后：挂载后新建的仓库也被发现（未发版）
+
+> 2026-12-22。用户报告：「启动的目录下在挂载后子目录新增 git 仓库没有识别到，验证并修复这个问题」。
+> 契约不升号（§6）：没有新服务、没有新座位，`ctx.git` 的方法签名一个都没改；变的是 **§3.2 的
+> 存在性规则**（仓库可以后来出现）、**§3.5 `Mounts` 多一个 `broadcast`**、**§4 多一类服务端广播
+> 事件**（`git.repos`）与 `[watch] enabled` 的覆盖范围。
+
+| 条款 | 本档之前 | 本档 |
+|---|---|---|
+| §3.2 存在性 | 只在 `onMount` 发现一次；之后新建的仓库要重新挂载才看得见 | 服务端按发现走查的那批目录监听文件系统，仓库后来出现也会被发现 |
+| 初始无仓库 | 该 mount 永远没有 `ctx.git`，两个 git 视图永远不注册 | 之后出现仓库时**动态 provide** `ctx.git`；仓库集合清空时撤回 |
+| 已有服务 | `repos()` 是构造时的固定清单 | 同一个服务实例随仓库集合**更新**；`status` / `log` 等随之使用新集合 |
+| 页面如何知道 | —（页面只在 boot 时读一次 `git.repos()`） | 服务端向该 mount 的页面广播 `git.repos`，`git-changes` 据此增删「变更」「历史」视图并重读列表；`onReconnect` 也重读 |
+| `Mounts` | `onMount` / `list` | 加 `broadcast(mountId, topic, payload)`（§3.5）：服务插件向该 mount 的页面推事件 |
+| `[watch] enabled` | 只关 `fs.watch` | 同时关仓库集合的监听（否则新建仓库仍会触发走查） |
+
+细则：
+
+- **为什么按目录监听而不是递归**：递归 `fs.watch` 会落进 `.git/` 与 `node_modules/`——正是仓库
+  发现要剪掉的两棵树——并把里面每一次文件写入都报上来；仓库集合只由目录项（`.git` 的出现/
+  消失、目录的创建/删除/改名）决定，普通文件保存不触发重扫。
+- **监听集合就是走查本身**：`RepositoryWatcher` 走 `[git] maxDepth` / `ignore` 的同一批目录，
+  每个目录装一个 `fs.watch`；目录新增/删除时随之增删监听。事件去抖（250ms）后重跑一次发现。
+- **为什么不改 `fs.watch` 去报新建目录**：那会改变 §3.1 已定的「只报该目录自身一层」的口径，
+  所有消费方都要跟着改；新建目录里的仓库由 `git.repos` 驱动页面刷新。
+- **没装 `git`**：`onMount` 仍只记一条原因；监听器不启动（否则每次事件都会再失败一次）。
+- **测法**：`packages/kernel/test/repos.test.ts`（`RepositoryWatcher`：新仓库、嵌套仓库、忽略目录、
+  `maxDepth`、关闭；`GitService.update`）；`packages/kernel/test/fork.test.ts`（`gitHalf`：无仓库 →
+  新建仓库后动态 provide 并广播；已有服务 → 更新并广播）；e2e
+  `apps/web/tests/m14-repos.spec.ts` 两条——纯目录挂载后新建仓库，两个 git 视图出现且显示改动/
+  提交；已有仓库的挂载再加入一个仓库，分组与历史 picker 更新。
 
 ## 待定清单（v0.4 后仍 🔲）
 

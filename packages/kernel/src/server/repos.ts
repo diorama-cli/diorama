@@ -22,6 +22,7 @@
  * repositories it may report. Both are configuration, not constants, because a
  * deep monorepo and a shallow workspace want different answers.
  */
+import { watch as watchPath, type FSWatcher } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { createIgnore, DEFAULT_IGNORE, type IgnoreRules } from '../shared/ignore.ts'
@@ -193,4 +194,225 @@ export async function readGitFile(dir: string): Promise<string | undefined> {
 /** Whether `path` is a directory (used by callers that need the distinction). */
 export async function isDirectory(path: string): Promise<boolean> {
   return stat(path).then(info => info.isDirectory(), () => false)
+}
+
+export interface RepositoryWatcherOptions {
+  /** Mount root, absolute. */
+  root: string
+  /** Ignore patterns pruned from the walk (default: the kernel's). */
+  ignore?: readonly string[]
+  /** How many levels below the root are watched (0 = the root only). */
+  maxDepth?: number
+  /** Quiet window before one rescan (ms). */
+  debounceMs?: number
+  /** Called when the tree may have gained or lost a repository. */
+  onChange: () => void | Promise<void>
+  /** Called when a watcher or the callback fails (never throws to the caller). */
+  onError?: (error: unknown) => void
+}
+
+interface WatchedDirectory {
+  watcher: FSWatcher
+  path: string
+}
+
+/**
+ * Watches the directories a repository discovery walk would visit, so a
+ * repository created (or removed) **after** the mount is noticed.
+ *
+ * The watcher is deliberately per-directory rather than recursive: a recursive
+ * watch would also descend into `node_modules` and `.git` trees, which are
+ * exactly what the discovery walk prunes. The set of watched directories is
+ * the walk itself: on every rescan it adds directories that appeared and drops
+ * ones that vanished. Events are debounced, and only a directory entry being
+ * renamed (`.git` appearing, a checkout moved in or deleted) schedules a scan —
+ * ordinary file writes inside a repository do not change its repository set.
+ */
+export class RepositoryWatcher {
+  private readonly root: string
+  private readonly ignore: IgnoreRules
+  private readonly maxDepth: number
+  private readonly debounceMs: number
+  private readonly onChange: () => void | Promise<void>
+  private readonly onError: (error: unknown) => void
+  private readonly watchers = new Map<string, WatchedDirectory>()
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private closed = false
+  private running = false
+  private pending = false
+  private started = false
+
+  constructor(options: RepositoryWatcherOptions) {
+    this.root = resolve(options.root)
+    this.ignore = createIgnore(options.ignore ?? DEFAULT_IGNORE)
+    this.maxDepth = options.maxDepth ?? DEFAULT_GIT_MAX_DEPTH
+    this.debounceMs = options.debounceMs ?? 250
+    this.onChange = options.onChange
+    this.onError = options.onError ?? (() => {})
+  }
+
+  /**
+   * Start watching. The first pass refreshes once (a repository may have
+   * appeared while mounting) and installs the watchers; resolves when that
+   * first pass is done.
+   */
+  async start(): Promise<void> {
+    if (this.closed || this.started) return
+    this.started = true
+    await this.run()
+  }
+
+  /** Stop watching and close every OS watcher. */
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+    if (this.timer !== undefined) clearTimeout(this.timer)
+    this.timer = undefined
+    for (const entry of this.watchers.values()) {
+      try {
+        entry.watcher.close()
+      } catch {
+        // Already closed.
+      }
+    }
+    this.watchers.clear()
+  }
+
+  /** Watched directories right now (diagnostics/tests). */
+  get watchedDirectories(): number {
+    return this.watchers.size
+  }
+
+  private schedule(): void {
+    if (this.closed) return
+    if (this.timer !== undefined) clearTimeout(this.timer)
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      void this.run()
+    }, this.debounceMs)
+    this.timer.unref?.()
+  }
+
+  private async run(): Promise<void> {
+    if (this.closed) return
+    if (this.running) {
+      this.pending = true
+      return
+    }
+    this.running = true
+    try {
+      try {
+        await this.onChange()
+      } catch (error) {
+        this.onError(error)
+      }
+      if (!this.closed) {
+        try {
+          await this.sync()
+        } catch (error) {
+          this.onError(error)
+        }
+      }
+    } finally {
+      this.running = false
+      if (this.pending && !this.closed) {
+        this.pending = false
+        this.schedule()
+      }
+    }
+  }
+
+  /** The directories a discovery walk would visit (root, then down to maxDepth). */
+  private async directories(): Promise<{ dir: string; path: string }[]> {
+    const out: { dir: string; path: string }[] = [{ dir: this.root, path: '' }]
+    let frontier: { dir: string; path: string; depth: number }[] = [{ dir: this.root, path: '', depth: 0 }]
+    while (frontier.length > 0) {
+      const next: typeof frontier = []
+      for (const level of frontier) {
+        if (level.depth >= this.maxDepth) continue
+        let entries
+        try {
+          entries = await readdir(level.dir, { withFileTypes: true })
+        } catch {
+          continue
+        }
+        for (const entry of entries) {
+          if (entry.name === '.git') continue
+          const childPath = level.path === '' ? entry.name : `${level.path}/${entry.name}`
+          if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+          if (this.ignore.matches(childPath, 'dir')) continue
+          const dir = join(level.dir, entry.name)
+          next.push({ dir, path: childPath, depth: level.depth + 1 })
+          out.push({ dir, path: childPath })
+        }
+      }
+      frontier = next
+    }
+    return out
+  }
+
+  private async sync(): Promise<void> {
+    if (this.closed) return
+    const wanted = new Map((await this.directories()).map(entry => [entry.dir, entry.path]))
+    if (this.closed) return
+    let added = false
+    for (const [abs, entry] of [...this.watchers]) {
+      if (wanted.has(abs)) continue
+      try {
+        entry.watcher.close()
+      } catch {
+        // Already closed.
+      }
+      this.watchers.delete(abs)
+    }
+    for (const [abs, path] of wanted) {
+      if (this.watchers.has(abs)) continue
+      try {
+        const watcher = watchPath(abs, { persistent: false }, (event, name) => {
+          if (this.closed) return
+          if (name === null || name === undefined) {
+            this.schedule()
+            return
+          }
+          const nameText = String(name)
+          // A repository appears as a `.git` entry; a checkout moved in or out
+          // appears as a directory rename in its parent. Both are `rename`.
+          if (event !== 'rename') return
+          if (nameText === '.git') {
+            this.schedule()
+            return
+          }
+          const child = path === '' ? nameText : `${path}/${nameText}`
+          if (this.ignore.matches(child, 'dir')) return
+          // A directory created, removed or moved is the other way a
+          // repository appears. A plain file creation is not: stat it and
+          // ignore it, so saving a new file does not rescan the tree.
+          void stat(join(this.root, ...child.split('/'))).then(
+            info => {
+              if (info.isDirectory()) this.schedule()
+            },
+            error => {
+              if ((error as { code?: string }).code === 'ENOENT') this.schedule()
+            },
+          )
+        })
+        watcher.on('error', () => {
+          try {
+            watcher.close()
+          } catch {
+            // Already closed.
+          }
+          this.watchers.delete(abs)
+          this.schedule()
+        })
+        this.watchers.set(abs, { watcher, path })
+        added = true
+      } catch {
+        // Unreadable / vanished directory: a later scan can try again.
+      }
+    }
+    // A directory may have gained a repository between this scan and the new
+    // watcher being installed: one more pass closes that window.
+    if (added) this.schedule()
+  }
 }

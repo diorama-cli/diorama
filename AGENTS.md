@@ -13,7 +13,15 @@
 | 3 | [docs/features.md](docs/features.md) | **有什么**：能力清单与档位（✅ / v1 / 未来 / 不做） |
 | 4 | 最近一档的 `docs/mN/spec.md` | **怎么实现的** + **§6.2 的坑**（见下面 §5） |
 
-最近一档是 [docs/m40/spec.md](docs/m40/spec.md)（**字符级 diff 的黄底黑字**：缺陷修复——用户报
+最近一档是 [docs/m41/spec.md](docs/m41/spec.md)（**挂载后新建的仓库也被发现**：缺陷修复——用户报
+「启动的目录下在挂载后子目录新增 git 仓库没有识别到」。根因是仓库发现只在 `onMount` 发生一次：
+`gitHalf` 没有仓库就直接 `return`、`GitService.views` 是构造时的固定清单、`git-changes` 只在
+`apply` 里 `hasGit` 一次就决定注不注册两个 `sidebar.views`。定稿：服务端 `RepositoryWatcher` 按
+发现走查的同一批目录逐个 `fs.watch`（不递归，避开 `.git`/`node_modules`），`onChange` 重发现——
+初始无仓库则**动态 provide** `ctx.git`、已有服务则 `update()`、清空则撤回；变化经
+`Mounts.broadcast` 广播 `git.repos`，页面据此增删两个视图并重读（`onReconnect` 也重读）。
+`[watch] enabled=false` 同时关掉仓库监听。契约 §3.2、§3.5、§4、§54）；
+上一档是 [docs/m40/spec.md](docs/m40/spec.md)（**字符级 diff 的黄底黑字**：缺陷修复——用户报
 「字符级 diff 有点亮瞎眼」，截图里是纯黄底黑字。那是浏览器对 `<mark>` 的 **UA 默认值**
 （`background: yellow; color: black`）：m39 加了 `.diorama-diff__mark`，`pnpm build` 刷新了
 `apps/web/dist`，但**没重新组装壳** `packages/cli/web/`，而 `assetsRoot()` **优先**它——插件 JS

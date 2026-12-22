@@ -143,7 +143,7 @@ function useChanges(mount: {
   git: GitClient
   fs: { list(path?: string): Promise<{ path: string; kind: string }[]>; watch(path: string, listener: (event: ChangeEvent) => void): () => void }
   /** The channel's reconnect notice (contract.md §4). */
-  rpc: { onReconnect(listener: () => void): () => void }
+  rpc: { onReconnect(listener: () => void): () => void; on(topic: string, listener: (payload: unknown) => void): () => void }
 }): {
   entries: GitStatusEntry[] | undefined
   error: string | undefined
@@ -216,10 +216,20 @@ function useChanges(mount: {
       refreshWatches()
       schedule()
     })
+    // The repository set changed on disk (contract.md §3.2): the watcher on
+    // the server noticed a repository appearing or leaving, so the watches and
+    // the status list may both be stale. No fs.watch event covers a new
+    // repository's own files, because its directory was not watched before.
+    const stopRepos = mount.rpc.on('git.repos', () => {
+      if (!live) return
+      refreshWatches()
+      schedule()
+    })
     return () => {
       live = false
       if (timer !== undefined) clearTimeout(timer)
       stopReconnect()
+      stopRepos()
       for (const dispose of watchers.values()) dispose()
       watchers.clear()
     }
@@ -227,7 +237,7 @@ function useChanges(mount: {
   return {
     entries: state.entries,
     error: state.error,
-    reload: () => setEpoch(value => value + 1),
+    reload: useCallback(() => setEpoch(value => value + 1), []),
   }
 }
 
@@ -1605,6 +1615,18 @@ function HistoryView({ active }: { active: boolean }) {
   const git = mount.git
   const history = useHistory(git)
   const router = ctx.router
+  // A repository appearing or leaving changes which histories exist
+  // (contract.md §3.2, §4): the server pushes `git.repos` when its watcher
+  // notices, and a reconnect re-reads because events are not replayed.
+  useEffect(() => {
+    const reload = history.reload
+    const stopRepos = mount.rpc.on('git.repos', () => reload())
+    const stopReconnect = mount.rpc.onReconnect(() => reload())
+    return () => {
+      stopRepos()
+      stopReconnect()
+    }
+  }, [mount.rpc, history.reload])
   const selected = useHistorySelection(ctx)
   // The row a Shift-click stretches from (v0.25): the one clicked last. It is
   // this view's own state, not the URL's — a refresh picks one commit and the
@@ -2180,20 +2202,59 @@ export function apply(ctx: Context) {
   // The commit seat is declared by `tabs`, like the diff seat (contract.md §5,
   // v0.6); this piece fills it. A commit is shown without being a tab.
   provideEntry(ctx, { id: 'git-changes:commit', name: 'seats.git-commit', order: 100 }, CommitSeat)
-  // Both views exist only where there is a repository (contract.md §3.2).
-  void hasGit(mount.git).then(present => {
-    if (!present) return
-    provideEntry(
-      ctx,
-      { id: 'git-changes:view', name: 'sidebar.views', key: CHANGES_VIEW, order: 20, title: '变更', icon: CHANGES_ICON },
-      ChangesView,
+  // Both views exist only where there is a repository (contract.md §3.2), and
+  // a repository may appear **after** the mount is up: the server watches the
+  // tree and broadcasts `git.repos` (contract.md §4). The entries are added
+  // when one exists and taken back when the last one leaves, so a plain
+  // directory still shows neither view.
+  let disposeViews: (() => void) | undefined
+  const setPresent = (present: boolean): void => {
+    if (present === (disposeViews !== undefined)) return
+    if (!present) {
+      disposeViews?.()
+      disposeViews = undefined
+      return
+    }
+    const disposers = [
+      provideEntry(
+        ctx,
+        { id: 'git-changes:view', name: 'sidebar.views', key: CHANGES_VIEW, order: 20, title: '变更', icon: CHANGES_ICON },
+        ChangesView,
+      ),
+      provideEntry(
+        ctx,
+        { id: 'git-changes:history', name: 'sidebar.views', key: HISTORY_VIEW, order: 30, title: '历史', icon: HISTORY_ICON },
+        HistoryView,
+      ),
+    ]
+    disposeViews = () => {
+      for (const dispose of disposers) dispose()
+    }
+  }
+  const refresh = (): void => {
+    void hasGit(mount.git).then(
+      present => {
+        setPresent(present)
+      },
+      () => {
+        // The service disappeared under us (unmount, or a lost repository set
+        // the server has not announced yet): keep the last state.
+      },
     )
-    provideEntry(
-      ctx,
-      { id: 'git-changes:history', name: 'sidebar.views', key: HISTORY_VIEW, order: 30, title: '历史', icon: HISTORY_ICON },
-      HistoryView,
-    )
+  }
+  const stopRepos = mount.rpc.on('git.repos', payload => {
+    const repos = (payload as { repos?: unknown })?.repos
+    if (Array.isArray(repos)) setPresent(repos.length > 0)
+    else refresh()
   })
+  const stopReconnect = mount.rpc.onReconnect(() => refresh())
+  ctx.effect(() => () => {
+    stopRepos()
+    stopReconnect()
+    disposeViews?.()
+    disposeViews = undefined
+  })
+  refresh()
 }
 
 /**
@@ -2307,9 +2368,11 @@ function clientTabs(ctx: Context): TabsService | undefined {
 }
 
 /** The mount handle when this context is a page, else `undefined`. */
-function clientMount(ctx: Context): { git: GitClient } | undefined {
+function clientMount(ctx: Context):
+  | { git: GitClient; rpc: { on(topic: string, listener: (payload: unknown) => void): () => void; onReconnect(listener: () => void): () => void } }
+  | undefined {
   try {
-    return (ctx as unknown as { mount?: { git: GitClient } }).mount
+    return (ctx as unknown as { mount?: { git: GitClient; rpc: { on(topic: string, listener: (payload: unknown) => void): () => void; onReconnect(listener: () => void): () => void } } }).mount
   } catch {
     return undefined
   }
